@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=KICKPI K7 MIPI-DSI default scale
+Name[de]=KICKPI K7 MIPI-DSI Standard-Skalierung
+Comment=Apply the 125% default scale to the MIPI-DSI (DSI-1) panel once per user
+Comment[de]=125%-Standardskalierung einmalig auf das MIPI-DSI-Panel (DSI-1) anwenden
+Exec=/usr/local/bin/kickpi-mipi-default-scale
+TryExec=/usr/local/bin/kickpi-mipi-default-scale
+Icon=preferences-system-display
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=2
+X-KDE-autostart-after=panel

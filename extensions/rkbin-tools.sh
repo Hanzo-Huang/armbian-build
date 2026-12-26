@@ -3,6 +3,11 @@
 
 function fetch_sources_tools__rkbin_tools() {
 	fetch_from_repo "${RKBIN_GIT_URL:-"https://github.com/armbian/rkbin"}" "rkbin-tools" "branch:${RKBIN_GIT_BRANCH:-"master"}"
+	# KickPi: stage board-specific blobs (rk3576 DDR LP4 1560MHz/LP5 2736MHz) into the rkbin tree,
+	# so ${RKBIN_DIR}/${DDR_BLOB} (see config/sources/families/include/rockchip64_common.inc) resolves.
+	if [[ -d "${SRC}/packages/bsp/kickpi/rkbin-tools" ]]; then
+		cp -frv "${SRC}"/packages/bsp/kickpi/rkbin-tools/* "${SRC}"/cache/sources/rkbin-tools/
+	fi
 }
 
 function build_host_tools__install_rkbin_tools() {

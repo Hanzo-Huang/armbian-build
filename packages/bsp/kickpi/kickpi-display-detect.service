@@ -1,0 +1,26 @@
+[Unit]
+# KICKPI K7 (RK3576): hide the phantom DSI-1 output when no MIPI panel is
+# plugged in, so KWin/KDE does not lay out the desktop for a 720x1280 display
+# that is not there and maps the DP touchscreen to the right output.
+#
+# Ordered after udev has settled (i2c touch probe, drm connectors) and before
+# anything starts a display server or a login prompt, and pulled in by both
+# targets so it also works on a system that boots to the console.
+Description=KICKPI K7 MIPI-DSI presence detection (disable phantom DSI when a DP/HDMI display is used)
+Documentation=file:/usr/local/sbin/kickpi-display-detect
+ConditionPathExists=/sys/class/drm
+Wants=systemd-udev-settle.service
+After=systemd-udev-settle.service
+Before=display-manager.service sddm.service getty@tty1.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/kickpi-display-detect
+# Never let the display helper stall or fail the boot.
+TimeoutStartSec=25
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target graphical.target

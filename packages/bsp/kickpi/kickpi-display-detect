@@ -1,0 +1,244 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0
+#
+# kickpi-display-detect -- automatic MIPI-DSI panel presence detection for the
+# KICKPI K7 (Rockchip RK3576).
+#
+# Problem
+# -------
+# The shipped device-tree overlay rk3576-kickpi-lcd-mipi-F050008M01.dtbo enables
+# `simple-panel-dsi`, a panel driver without any hotplug / detect support.  The
+# DSI connector therefore *always* reports "connected" (720x1280) even when no
+# MIPI panel is plugged in.  With a DP monitor attached, KWin/KDE then believes
+# there are two outputs: it pops up the "new display found" chooser, lays the UI
+# out for the phantom 720x1280 output and maps the DP USB touchscreen to the
+# wrong output, so touching the DP monitor does not work.
+#
+# What this does (once, early in the boot, before the display manager)
+# -------------------------------------------------------------------
+#  1. force-loads the touchscreen / HID input drivers, so the i2c touch
+#     controllers and USB (DP) multitouch panels have been probed by the time
+#     the detection runs;
+#  2. decides whether a KickPi MIPI panel is physically present, by looking for
+#     the input device the MIPI panel's touch controller (FocalTech FT8756 on
+#     i2c0 0x38, Goodix GT911/GT9xx on i2c0 0x14/0x5d) creates when it really
+#     talks to the panel -- a disconnected panel leaves the i2c bus silent, the
+#     probe fails and no input device is registered;
+#  3. decides whether an external display (DP-* or HDMI-A-*) is connected;
+#  4. if no MIPI panel is present *and* an external display is connected, forces
+#     the DSI connector(s) off through the standard DRM sysfs attribute
+#     (/sys/class/drm/cardN-DSI-M/status, which accepts "detect", "on",
+#     "on-digital" and "off" -- see status_store() in drivers/gpu/drm/drm_sysfs.c;
+#     "off" sets DRM_FORCE_OFF, so drm_helper_probe_single_connector_modes()
+#     reports the connector as disconnected and the compositor no longer sees a
+#     phantom output).
+#
+# The DSI connector is left untouched in every other case, so a MIPI-only board,
+# a MIPI + DP board and a headless board all keep working as before.
+#
+# Options (only needed for testing; the systemd unit calls it with none):
+#   --sysfs-root DIR   operate on a fake sysfs tree (skips modprobe/udevadm/logger)
+#   --dry-run          decide and print, but never write to sysfs
+#   --wait SECONDS     poll up to SECONDS for a late touchscreen probe (default 3)
+#   --verbose          also print every connector that was inspected
+#   -h|--help          this help
+#
+# Exit status is always 0: this is a best-effort oneshot boot helper and must
+# never make the boot fail (a broken DRM attribute must not block SDDM).
+
+set -u
+
+SYSFS_ROOT="/sys"
+DRY_RUN=0
+VERBOSE=0
+WAIT_SECONDS=3
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--sysfs-root) SYSFS_ROOT="${2:-/sys}"; shift 2 ;;
+		--sysfs-root=*) SYSFS_ROOT="${1#*=}"; shift ;;
+		--dry-run) DRY_RUN=1; shift ;;
+		--verbose) VERBOSE=1; shift ;;
+		--wait) WAIT_SECONDS="${2:-3}"; shift 2 ;;
+		--wait=*) WAIT_SECONDS="${1#*=}"; shift ;;
+		-h | --help)
+			awk 'NR > 1 { if ($0 ~ /^#/) { sub(/^# ?/, ""); print } else { exit } }' "$0"
+			exit 0
+			;;
+		*)
+			echo "kickpi-display-detect: unknown argument: $1" >&2
+			exit 0
+			;;
+	esac
+done
+
+# Only touch the hardware when we are really looking at the live /sys.  With
+# --sysfs-root pointing somewhere else (verification harness) everything below
+# becomes a pure function of the fake tree.
+LIVE=0
+if [ "${SYSFS_ROOT%/}" = "/sys" ]; then
+	LIVE=1
+fi
+
+log() {
+	if [ "${LIVE}" = "1" ] && command -v logger >/dev/null 2>&1; then
+		logger -t kickpi-display-detect -- "$*"
+	fi
+	echo "kickpi-display-detect: $*"
+}
+
+# --------------------------------------------------------------------------- 1
+# Make sure the touch input drivers are there.  `ft8756` / `goodix` are the
+# names the Rockchip BSP documents, but this kernel ships the same drivers as
+# focaltech_tp.ko / goodix_ts.ko, so load both spellings as well.  Every failure
+# is harmless: a module that is built in or already loaded makes modprobe return
+# non-zero on some versions, and a missing one must not abort the boot.
+if [ "${LIVE}" = "1" ]; then
+	modprobe -q ft8756 2>/dev/null || true
+	modprobe -q goodix 2>/dev/null || true
+	modprobe -q hid_multitouch 2>/dev/null || true
+	# The same two touch controllers under the module names this kernel uses.
+	modprobe -q focaltech_tp 2>/dev/null || true
+	modprobe -q goodix_ts 2>/dev/null || true
+
+	# Let udev finish probing the drm connectors and the i2c touch controllers.
+	udevadm settle --timeout=5 || true
+fi
+
+# --------------------------------------------------------------------------- 2
+# Is a KickPi MIPI panel physically connected?
+
+# Primary: the touch controller of the panel registered an input device.  The
+# input device is a child of the i2c client (fts_input_init() sets
+# input_dev->dev.parent = ts_data->dev), hence the
+# /sys/bus/i2c/devices/<bus>-<addr>/input/inputN path.
+find_mipi_input_devices() {
+	local addr dev
+	for addr in 0-0038 0-0014 0-005d; do
+		for dev in "${SYSFS_ROOT}/bus/i2c/devices/${addr}"/input/input*; do
+			if [ -e "${dev}" ]; then
+				echo "${dev}"
+			fi
+		done
+	done
+}
+
+# Secondary: some FocalTech/Goodix driver revisions register the input device
+# outside the i2c client (platform or virtual input class).  The input device
+# *name* is stable though: the FocalTech BSP driver uses FTS_DRIVER_NAME
+# ("fts_ts"), the Goodix drivers use "Goodix Capacitive TouchScreen".
+find_mipi_input_names() {
+	local namefile name
+	for namefile in "${SYSFS_ROOT}/class/input/input"*/name; do
+		[ -e "${namefile}" ] || continue
+		name="$(cat "${namefile}" 2>/dev/null)"
+		case "${name,,}" in
+			*fts_ts* | *ft8756* | *gt9xx* | *goodix*) echo "${namefile%/*} (${name})" ;;
+		esac
+	done
+}
+
+detect_mipi() {
+	local found
+	found="$(find_mipi_input_devices)"
+	if [ -n "${found}" ]; then
+		MIPI_PRESENT=1
+		MIPI_SOURCE="i2c input device: $(echo ${found})"
+		return 0
+	fi
+	found="$(find_mipi_input_names)"
+	if [ -n "${found}" ]; then
+		MIPI_PRESENT=1
+		MIPI_SOURCE="input device name: ${found}"
+		return 0
+	fi
+	MIPI_PRESENT=0
+	MIPI_SOURCE="no ft8756/gt9xx input device"
+	return 1
+}
+
+# The touch controller probes asynchronously with respect to the drm device (it
+# may still be uploading firmware), so give it a short, bounded chance.
+detect_mipi
+if [ "${MIPI_PRESENT}" = "0" ] && [ "${WAIT_SECONDS}" -gt 0 ] 2>/dev/null; then
+	deadline=$((SECONDS + WAIT_SECONDS))
+	while [ "${SECONDS}" -lt "${deadline}" ]; do
+		sleep 0.5
+		detect_mipi && break
+	done
+fi
+
+# --------------------------------------------------------------------------- 3
+# Is any external display (DP / HDMI) connected?
+EXT_CONNECTED=0
+EXT_SOURCE=""
+seen=" "
+for statusf in "${SYSFS_ROOT}/class/drm/card"*-DP-*/status \
+	"${SYSFS_ROOT}/class/drm/card"*-HDMI-A-*/status \
+	"${SYSFS_ROOT}/class/drm/card"*-HDMI-*/status; do
+	[ -e "${statusf}" ] || continue
+	# HDMI-A-1 matches both HDMI globs above; look at each connector once.
+	case "${seen}" in *" ${statusf} "*) continue ;; esac
+	seen="${seen}${statusf} "
+	state="$(cat "${statusf}" 2>/dev/null)"
+	connector="$(basename "$(dirname "${statusf}")")"
+	[ "${VERBOSE}" = "1" ] && echo "kickpi-display-detect: connector ${connector} = ${state}"
+	if [ "${state}" = "connected" ]; then
+		EXT_CONNECTED=1
+		EXT_SOURCE="${EXT_SOURCE} ${connector}"
+	fi
+done
+
+# --------------------------------------------------------------------------- 4
+# Collect the DSI connectors and act.
+DSI_CONNECTORS=""
+for statusf in "${SYSFS_ROOT}/class/drm/card"*-DSI-*/status; do
+	[ -e "${statusf}" ] || continue
+	DSI_CONNECTORS="${DSI_CONNECTORS} ${statusf}"
+	[ "${VERBOSE}" = "1" ] &&
+		echo "kickpi-display-detect: dsi connector $(basename "$(dirname "${statusf}")") = $(cat "${statusf}" 2>/dev/null)"
+done
+DSI_CONNECTORS="${DSI_CONNECTORS# }"
+
+if [ -z "${DSI_CONNECTORS}" ]; then
+	log "no DSI connector in DRM, nothing to do (MIPI_PRESENT=${MIPI_PRESENT} EXT_CONNECTED=${EXT_CONNECTED})"
+	echo "MIPI_PRESENT=${MIPI_PRESENT}"
+	echo "MIPI_SOURCE=${MIPI_SOURCE}"
+	echo "EXT_CONNECTED=${EXT_CONNECTED}"
+	echo "EXT_SOURCE=${EXT_SOURCE# }"
+	echo "DSI_CONNECTORS="
+	echo "ACTION=none"
+	exit 0
+fi
+
+ACTION="keep"
+if [ "${MIPI_PRESENT}" = "0" ] && [ "${EXT_CONNECTED}" = "1" ]; then
+	log "no MIPI panel detected and external display connected -> disabling DSI connector(s)"
+
+	ACTION="disable"
+	for statusf in ${DSI_CONNECTORS}; do
+		connector="$(basename "$(dirname "${statusf}")")"
+		if [ "${DRY_RUN}" = "1" ]; then
+			echo "kickpi-display-detect: --dry-run: would write 'off' to ${connector}"
+			continue
+		fi
+		if echo off >"${statusf}" 2>/dev/null; then
+			log "forced ${connector} to 'off' (status now '$(cat "${statusf}" 2>/dev/null)')"
+		else
+			# Read-only sysfs (e.g. a fake tree) or a kernel without a
+			# writable connector status: log and carry on.
+			log "could not write 'off' to ${connector} (ignored)"
+		fi
+	done
+else
+	log "keeping DSI connector enabled (MIPI_PRESENT=${MIPI_PRESENT} EXT_CONNECTED=${EXT_CONNECTED})"
+fi
+
+echo "MIPI_PRESENT=${MIPI_PRESENT}"
+echo "MIPI_SOURCE=${MIPI_SOURCE}"
+echo "EXT_CONNECTED=${EXT_CONNECTED}"
+echo "EXT_SOURCE=${EXT_SOURCE# }"
+echo "DSI_CONNECTORS=$(for statusf in ${DSI_CONNECTORS}; do basename "$(dirname "${statusf}")"; done | tr '\n' ' ')"
+echo "ACTION=${ACTION}"
+
+exit 0

@@ -1,0 +1,194 @@
+#!/bin/bash
+# KICKPI K7 (RK3576) - one-shot default scale for the MIPI-DSI panel under KDE Plasma.
+#
+# The 5" panel is 720x1280, which is uncomfortably dense at 100%; 125% is the sane
+# default for it.  This script is started once per user from
+# /etc/xdg/autostart/kickpi-mipi-default-scale.desktop (KDE only) and then never
+# again: on success it drops a per-user stamp file
+#
+#     ${XDG_CONFIG_HOME:-$HOME/.config}/kickpi-mipi-scale-applied
+#
+# so a scale the user picks later in System Settings -> Display & Monitor is never
+# overwritten.  Delete the stamp file to get the 125% default back on the next login.
+#
+# Only the DSI-1 output is ever touched: DP-1 / HDMI-A-1 (external monitors) keep
+# whatever mode/scale KScreen/Auto-Scale picked for them.  If DSI-1 is not present or
+# not enabled in this session (booted on DP/HDMI only, MIPI panel unplugged/disabled),
+# nothing happens and *no* stamp is written, so the 125% default still applies the
+# first time the MIPI panel is actually used.
+#
+# Parsing note: kscreen-doctor -o is read with ANSI colour escapes stripped and the
+# *complete* multi-line block of the DSI-1 output is inspected, so both the Plasma 5
+# single-line layout and the Plasma 6 layout (status words on their own indented lines
+# below "Output: ...") are handled.  See strip_ansi()/output_block() below.
+#
+# The 90 degree landscape orientation is intentionally NOT done here: it comes from
+# the kernel command line (video=DSI-1:panel_orientation=right_side_up, set through
+# `extraargs` in /boot/armbianEnv.txt).  That is what makes the DRM "panel
+# orientation" connector property rotate plymouth, fbcon, SDDM and KWin itself, and
+# KWin then maps the MIPI touchscreen to the rotated output automatically.
+set -u
+
+PROG=${0##*/}
+OUTPUT=DSI-1
+SCALE=1.25
+WAIT_SECS=${KICKPI_MIPI_SCALE_WAIT:-15}
+STAMP="${XDG_CONFIG_HOME:-${HOME:-/root}/.config}/kickpi-mipi-scale-applied"
+
+DRY_RUN=0
+VERBOSE=0
+
+usage() {
+	cat <<-EOF
+	Usage: ${PROG} [--dry-run] [--verbose] [--wait SECONDS] [--reset] [--help]
+
+	Applies scale ${SCALE} to the ${OUTPUT} output, once per user (guarded by
+	${STAMP}).
+
+	  --dry-run   report what would be done, change nothing, write no stamp
+	  --verbose   print the decision process (also logged to the journal)
+	  --wait N    seconds to wait for ${OUTPUT} to appear in kscreen-doctor -o
+	              (default ${WAIT_SECS}; 0 = single check, no waiting)
+	  --reset     remove the stamp file and exit (re-arms the default)
+	  --help      this text
+	EOF
+}
+
+log() {
+	logger -t "${PROG}" -- "$*" 2>/dev/null || true
+	(( VERBOSE )) && printf '%s: %s\n' "${PROG}" "$*" >&2
+	return 0
+}
+
+while (( $# )); do
+	case "$1" in
+		--dry-run) DRY_RUN=1 ;;
+		--verbose) VERBOSE=1 ;;
+		--wait) shift; WAIT_SECS=${1:-15} ;;
+		--wait=*) WAIT_SECS=${1#--wait=} ;;
+		--reset)
+			rm -f -- "${STAMP}"
+			printf 'removed %s\n' "${STAMP}"
+			exit 0
+			;;
+		--help | -h) usage; exit 0 ;;
+		*) printf '%s: unknown argument: %s\n' "${PROG}" "$1" >&2; usage >&2; exit 2 ;;
+	esac
+	shift
+done
+
+[[ ${WAIT_SECS} =~ ^[0-9]+$ ]] || WAIT_SECS=15
+
+# 1. Already applied for this user? Then the user's own choice wins, forever.
+if [[ -e ${STAMP} ]]; then
+	log "stamp ${STAMP} exists - keeping the user's scale, nothing to do"
+	exit 0
+fi
+
+# 2. kscreen-doctor ships with the `kscreen` package (installed by the KDE desktop).
+if ! command -v kscreen-doctor >/dev/null 2>&1; then
+	log "kscreen-doctor not found - not a KDE Plasma session? nothing to do"
+	exit 0
+fi
+
+# 3. Wait for KScreen to publish the outputs (at autostart phase 2 the Wayland
+#    backend may still be enumerating connectors).
+#
+#    `kscreen-doctor -o` has to be parsed carefully, there are two traps:
+#
+#    a) kscreen-doctor colourises its output with ANSI SGR escapes even when stdout
+#       is a pipe, so the output name arrives as "\x1b[01;32mDSI-1\x1b[0;0m" and a
+#       pattern like `Output:.*[[:space:]]DSI-1([[:space:]]|$)` never matches (the
+#       ESC of the reset sequence follows the name).  strip_ansi() removes them.
+#
+#    b) Plasma 5 put everything on the header line,
+#
+#         Output: 1 DSI-1 <uuid> enabled connected primary MIPI
+#
+#       while Plasma 6 prints the status words on *separate indented lines* below
+#       the header:
+#
+#         Output: 1 DSI-1 <uuid>
+#                 enabled
+#                 connected
+#                 priority 1
+#                 ...
+#
+#       so checking for "enabled" on the header line alone always fails on Plasma 6.
+#       output_block() returns the *whole* block of one output (its "Output:" header
+#       line plus all following lines up to the next "Output:" header) and the word
+#       "enabled" is then searched in that block - which works for both layouts.
+strip_ansi() {
+	# Remove CSI escape sequences (SGR colours are all kscreen-doctor emits).
+	sed -r 's/\x1B\[[0-9;]*[A-Za-z]//g'
+}
+
+output_block() {
+	# $1 = connector name (DSI-1). Reads `kscreen-doctor -o` on stdin and prints the
+	# complete multi-line block of that connector, nothing else.
+	awk -v want="$1" '
+		# Word match on whitespace-split fields, so "DSI-1" never matches "DSI-10"
+		# and "enabled" never matches "disabled" (see the grep below).
+		function has_word(line,   i, n, fields) {
+			n = split(line, fields, /[[:space:]]+/)
+			for (i = 1; i <= n; i++) {
+				if (fields[i] == want) return 1
+			}
+			return 0
+		}
+		/^[[:space:]]*Output:/ {
+			if (in_block) exit   # next Output: header -> our block has ended
+			if (has_word($0)) in_block = 1
+		}
+		in_block { print }
+	'
+}
+
+out=""
+dsi_block=""
+deadline=$((SECONDS + WAIT_SECS))
+while :; do
+	out=$(timeout 10 kscreen-doctor -o 2>/dev/null) || out=""
+	out=$(printf '%s\n' "${out}" | strip_ansi)
+	dsi_block=$(printf '%s\n' "${out}" | output_block "${OUTPUT}")
+	[[ -n ${dsi_block} ]] && break
+	(( SECONDS >= deadline )) && break
+	sleep 1
+done
+
+if [[ -n ${dsi_block} && ${VERBOSE} -eq 1 ]]; then
+	printf '%s\n%s\n' '--- kscreen-doctor -o (ANSI stripped) ---' "${out}" >&2
+fi
+
+# 4. No MIPI panel in this session: do nothing and do NOT stamp, so the default is
+#    still applied the first time the panel shows up on a later boot.
+if [[ -z ${dsi_block} ]]; then
+	log "${OUTPUT} not listed by kscreen-doctor - external display only, will retry on a later boot"
+	exit 0
+fi
+# "enabled" as a word anywhere in the block: on the header line (Plasma 5) or on an
+# indented line (Plasma 6).  "disabled" does not match - the test is bounded by
+# whitespace/line ends, it is not a substring search.
+if ! grep -qE '(^|[[:space:]])enabled([[:space:]]|$)' <<<"${dsi_block}"; then
+	log "${OUTPUT} is present but disabled - will retry on a later boot"
+	exit 0
+fi
+
+# 5. DSI-1 is active: set the default scale. Never DP-1 / HDMI-A-1.
+cmd=(kscreen-doctor "output.${OUTPUT}.scale.${SCALE}")
+if (( DRY_RUN )); then
+	log "dry run: would execute '${cmd[*]}' and create ${STAMP}"
+	printf '%s\n' "${cmd[*]}"
+	exit 0
+fi
+
+if "${cmd[@]}" >/dev/null 2>&1; then
+	mkdir -p -- "${STAMP%/*}" && : >"${STAMP}"
+	log "applied scale ${SCALE} to ${OUTPUT} (stamp ${STAMP} created; user changes are permanent)"
+	[[ ${VERBOSE} -eq 1 ]] && kscreen-doctor -o 2>/dev/null >&2
+else
+	log "failed to run '${cmd[*]}' - no stamp written, will retry on a later boot"
+fi
+
+# A display helper must never block login with a non-zero exit status.
+exit 0
