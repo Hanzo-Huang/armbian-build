@@ -1,0 +1,152 @@
+name: Build & Release KICKPI K7
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Ubuntu/Debian release codename"
+        type: choice
+        default: resolute
+        options:
+          - resolute
+          - noble
+          - trixie
+      build_desktop:
+        description: "Build desktop image"
+        type: choice
+        default: "yes"
+        options:
+          - "yes"
+          - "no"
+      desktop_environment:
+        description: "Desktop environment (when build_desktop=yes)"
+        type: choice
+        default: kde-plasma
+        options:
+          - kde-plasma
+          - gnome
+          - xfce
+      desktop_tier:
+        description: "Desktop tier"
+        type: choice
+        default: minimal
+        options:
+          - minimal
+          - mid
+          - full
+      revision:
+        description: "Optional Armbian REVISION override (leave empty for VERSION default)"
+        type: string
+        default: ""
+  push:
+    tags:
+      - "kickpi-k7-*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-kickpi-k7:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium \
+            /usr/local/lib/node_modules
+          sudo docker system prune -af || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Build KICKPI K7 Armbian image
+        id: build
+        run: |
+          set -euo pipefail
+          RELEASE="${{ inputs.release || 'resolute' }}"
+          BUILD_DESKTOP="${{ inputs.build_desktop || 'yes' }}"
+          DESKTOP_ENVIRONMENT="${{ inputs.desktop_environment || 'kde-plasma' }}"
+          DESKTOP_TIER="${{ inputs.desktop_tier || 'minimal' }}"
+          REVISION_INPUT="${{ inputs.revision }}"
+
+          ARGS=(
+            build
+            BOARD=kickpi-k7
+            BRANCH=vendor
+            RELEASE="${RELEASE}"
+            BUILD_MINIMAL=no
+            BUILD_DESKTOP="${BUILD_DESKTOP}"
+            KERNEL_CONFIGURE=no
+            KERNEL_GIT=shallow
+            PREFER_DOCKER=no
+            COMPRESS_OUTPUTIMAGE=sha,img,xz
+            SHARE_LOG=no
+          )
+
+          if [[ "${BUILD_DESKTOP}" == "yes" ]]; then
+            ARGS+=(
+              DESKTOP_ENVIRONMENT="${DESKTOP_ENVIRONMENT}"
+              DESKTOP_TIER="${DESKTOP_TIER}"
+            )
+          fi
+
+          if [[ -n "${REVISION_INPUT}" ]]; then
+            ARGS+=(REVISION="${REVISION_INPUT}")
+          fi
+
+          echo "Running: ./compile.sh ${ARGS[*]}"
+          ./compile.sh "${ARGS[@]}"
+
+          echo "=== Output images ==="
+          ls -lh output/images/
+          IMG_XZ=$(ls output/images/*.img.xz | head -n 1)
+          IMG_NAME=$(basename "${IMG_XZ}")
+          SHA_VAL=$(awk '{print $1}' "${IMG_XZ}.sha")
+          echo "img_name=${IMG_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "sha256=${SHA_VAL}" >> "${GITHUB_OUTPUT}"
+
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "tag_name=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "tag_name=kickpi-k7-$(date -u +%Y%m%d)-${GITHUB_RUN_NUMBER}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag_name }}
+          name: "KICKPI K7 (RK3576) — ${{ steps.tag.outputs.tag_name }}"
+          draft: false
+          prerelease: false
+          body: |
+            ## KICKPI K7 (Rockchip RK3576) Armbian Image
+
+            - **Image:** `${{ steps.build.outputs.img_name }}`
+            - **SHA-256:** `${{ steps.build.outputs.sha256 }}`
+            - **Release:** Ubuntu `${{ inputs.release || 'resolute' }}` / `${{ inputs.desktop_environment || 'kde-plasma' }}` (`${{ inputs.desktop_tier || 'minimal' }}`)
+            - **Kernel:** Rockchip vendor 6.1 (Panfrost/Mesa GPU, 4 MIPI-DSI overlays + auto-detect)
+            - **Default login:** `root` / `1234` (official `armbian-firstlogin` runs on first boot)
+
+            ### Flash to SD Card
+            ```bash
+            xzcat ${{ steps.build.outputs.img_name }} | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync
+            ```
+          files: |
+            output/images/*.img.xz
+            output/images/*.img.xz.sha
+            output/images/*.img.txt
